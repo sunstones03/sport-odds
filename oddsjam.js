@@ -4,7 +4,8 @@
 //   the Refresh button. Never on a timer.
 // - Per player × market × book: OddsJam's price if it has one; else OddsJam's last price this
 //   session, shown closed (a price that disappears means the book closed it); else SGO's.
-//   If the last OddsJam fetch failed, SGO is used for everything.
+//   If the last OddsJam fetch failed (e.g. Cloudflare), the last good fetch is still shown;
+//   SGO replaces it only for a book SGO checked more recently (user decision 2026-12-07).
 // - Consensus is our own (computeConsensus), over the merged books.
 
 import { spawn } from 'node:child_process';
@@ -16,10 +17,12 @@ const PYTHON = process.env.PYTHON || fileURLToPath(new URL('./venv/bin/python', 
 const HELPER = fileURLToPath(new URL('./oddsjam.py', import.meta.url));
 const CALL_TIMEOUT_MS = 45_000;
 // Bursts of requests get OddsJam blocked by Cloudflare (seen 2026-11-03 after ~20 requests in
-// 4 minutes), so requests are spaced out and recent fetches reused.
-const REUSE_MS = 60_000; // opening/switching to a market fetched this recently reuses that fetch
-const FORCE_MIN_MS = 5_000; // the Refresh button can't fetch the same market more often than this
-const MIN_GAP_MS = 1_500; // between any two OddsJam requests
+// 4 minutes). User decision 2026-12-07: be very frugal. Recent fetches are reused, the
+// Refresh button is rate-limited, and all requests share a budget; requests over it wait.
+const REUSE_MS = 5 * 60_000; // opening/switching to a market fetched this recently reuses that fetch
+const FORCE_MIN_MS = 60_000; // the Refresh button can't fetch the same market more often than this
+const MIN_GAP_MS = 3_000; // between any two OddsJam requests
+const BUDGET = { count: 8, windowMs: 5 * 60_000 }; // at most 8 requests in any 5 minutes
 const BLOCK_BACKOFF_MS = [5, 10, 20, 40].map((m) => m * 60_000); // after Cloudflare blocks
 
 // ---------- token ----------
@@ -83,14 +86,26 @@ function helper() {
   return proc;
 }
 
-// Requests run one at a time, at least MIN_GAP_MS apart.
+// Requests run one at a time, at least MIN_GAP_MS apart and within BUDGET.
 let chain = Promise.resolve();
 let lastCallAt = 0;
+const sentAt = []; // start times of requests in the last BUDGET.windowMs
+let waitUntil = 0; // when the request at the head of the queue may go, if it is waiting
 
 function call(path, params) {
   const run = chain.then(async () => {
-    const wait = lastCallAt + MIN_GAP_MS - Date.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    const now = Date.now();
+    while (sentAt.length && sentAt[0] <= now - BUDGET.windowMs) sentAt.shift();
+    const budgetAt = sentAt.length >= BUDGET.count ? sentAt[sentAt.length - BUDGET.count] + BUDGET.windowMs : 0;
+    const at = Math.max(lastCallAt + MIN_GAP_MS, budgetAt);
+    if (at > now) {
+      waitUntil = at;
+      await new Promise((r) => setTimeout(r, at - now));
+      waitUntil = 0;
+    }
+    // An earlier request in the queue may have been blocked while this one waited.
+    if (Date.now() < blockedUntil) return { ok: false, kind: 'blocked', message: 'Cloudflare blocked OddsJam', notSent: true };
+    sentAt.push(Date.now());
     const res = await send(path, params);
     lastCallAt = Date.now();
     return res;
@@ -179,7 +194,7 @@ async function fetchMarket(leagueID, cfg, mode) {
       res = { ok: false, kind: 'auth', message: TOKEN ? 'OddsJam did not accept the access token' : 'No OddsJam access token' };
     }
     if (!res.ok) {
-      if (res.kind === 'blocked') {
+      if (res.kind === 'blocked' && !res.notSent) {
         blockedUntil = Date.now() + BLOCK_BACKOFF_MS[Math.min(blockStreak, BLOCK_BACKOFF_MS.length - 1)];
         blockStreak++;
       }
@@ -217,9 +232,11 @@ export function status(leagueID, statIDs) {
   if (!TOKEN) return { ...base, state: 'off' };
   if (!mapped.length) return { ...base, state: 'unmapped' };
   const ms = mapped.map((s) => markets.get(`${leagueID}|${cfgs[s].market}`));
+  // Oldest last good fetch: what a failed refresh still shows.
+  const kept = ms.filter((m) => m?.at).map((m) => m.at).sort()[0] || null;
   const failed = ms.find((m) => m && !m.ok && m.kind);
-  if (failed) return { ...base, state: failed.kind, message: failed.message, retryAt: failed.retryAt || null };
-  if (ms.some((m) => m?.pending)) return { ...base, state: 'pending' };
+  if (failed) return { ...base, state: failed.kind, message: failed.message, retryAt: failed.retryAt || null, keptFrom: kept };
+  if (ms.some((m) => m?.pending)) return { ...base, state: 'pending', waitUntil: waitUntil ? new Date(waitUntil).toISOString() : null };
   if (ms.some((m) => !m?.at)) return { ...base, state: 'none' }; // not fetched yet
   // Oldest fetch, so "fetched 3m ago" is never fresher than any market in a CSV.
   return { ...base, state: 'ok', fetchedAt: ms.map((m) => m.at).sort()[0], partial: mapped.length < statIDs.length };
@@ -270,7 +287,8 @@ export function merge(events, leagueID, statIDs) {
   for (const statID of statIDs) {
     const cfg = cfgs[statID];
     const m = cfg && markets.get(`${leagueID}|${cfg.market}`);
-    if (m?.ok) apply(out, statID, cfg, m);
+    // After a failed fetch the last good one is still used (user decision 2026-12-07).
+    if (m?.at) apply(out, statID, cfg, m);
   }
   for (const e of out) {
     const groups = new Map();
@@ -300,8 +318,25 @@ function looseMatch(e, name) {
   return hits.length === 1 ? hits[0][0] : null;
 }
 
+// If the last fetch failed (m.ok false), m holds the last good fetch's prices. They still win,
+// except over an SGO quote for the same book checked after that fetch.
 function apply(events, statID, cfg, m) {
   const bet = cfg.bet || 'ou';
+  const stale = !m.ok;
+  // Stale: player × book pairs SGO checked after the last good fetch. Decided per player and
+  // book, not per side, so a book's over and under never come from different sources.
+  const sgoNewer = new Set();
+  if (stale) {
+    const fetched = Date.parse(m.at);
+    for (const e of events) {
+      for (const o of e.odds) {
+        if (o.statID !== statID) continue;
+        for (const [book, q] of Object.entries(o.byBookmaker)) {
+          if (q.checked && Date.parse(q.checked) > fetched) sgoNewer.add(`${e.eventID}|${o.playerID}|${book}`);
+        }
+      }
+    }
+  }
   const index = new Map(); // event -> { names: normName -> playerID, odds: "player|side" -> odd }
   const ctx = (e) => {
     if (!index.has(e)) {
@@ -331,6 +366,7 @@ function apply(events, statID, cfg, m) {
       e.odds.push(o);
       c.odds.set(`${playerID}|${q.side}`, o);
     }
+    if (sgoNewer.has(`${e.eventID}|${playerID}|${q.book}`)) return; // both sides stay SGO's
     o.byBookmaker[q.book] = value;
   };
   // Closed first, so a current price for the same cell wins.

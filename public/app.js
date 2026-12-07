@@ -427,18 +427,23 @@ function ago(iso) {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
-// The OddsJam part of the status line. warn: OddsJam failed and SGO is shown instead.
+// The OddsJam part of the status line. warn: the last OddsJam fetch failed (its last good
+// prices stay up if there are any, else SGO).
 function ojStatus(oj, csv) {
   const clock = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   switch (oj?.state) {
     case 'ok': return { text: `OddsJam fetched ${ago(oj.fetchedAt)} ago${oj.partial ? ' (some markets SGO only)' : ''}` };
     case 'unmapped': return { text: `SGO only for ${csv ? 'these markets' : 'this market'}` };
     case 'none': return { text: 'OddsJam not fetched yet' };
-    case 'pending': return { text: 'Fetching OddsJam prices…' };
-    case 'blocked': return { text: `OddsJam blocked by Cloudflare, showing SGO prices${oj.retryAt ? ` (retry after ${clock(oj.retryAt)})` : ''}`, warn: true };
-    case 'auth': return { text: 'OddsJam token not accepted, showing SGO prices', warn: true };
+    case 'pending': return { text: oj.waitUntil ? `OddsJam request waiting until ${clock(oj.waitUntil)} (request limit)` : 'Fetching OddsJam prices…' };
     case undefined: case 'off': return { text: '' };
-    default: return { text: `OddsJam unavailable (${oj.message}), showing SGO prices`, warn: true };
+  }
+  // Failed: the last OddsJam prices stay up if there are any.
+  const showing = oj.keptFrom ? `showing OddsJam prices from ${ago(oj.keptFrom)} ago` : 'showing SGO prices';
+  switch (oj.state) {
+    case 'blocked': return { text: `OddsJam blocked by Cloudflare, ${showing}${oj.retryAt ? ` (retry after ${clock(oj.retryAt)})` : ''}`, warn: true };
+    case 'auth': return { text: `OddsJam token not accepted, ${showing}`, warn: true };
+    default: return { text: `OddsJam unavailable (${oj.message}), ${showing}`, warn: true };
   }
 }
 
