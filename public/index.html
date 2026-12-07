@@ -17,6 +17,8 @@
     </span>
   </header>
 
+  <div id="notice" role="status" hidden></div>
+
   <nav id="views" role="tablist" aria-label="View">
     <button data-view="viewer" role="tab">Viewer</button><button data-view="csv" role="tab">CSV</button>
   </nav>
@@ -42,7 +44,7 @@
 
   <div id="csv-tabs" hidden></div>
 
-  <div id="status"><p id="message"></p><span id="csv-action"></span><span id="updated"></span></div>
+  <div id="status"><p id="message"></p><span id="csv-action"></span><span id="updated"></span><button class="btn" id="refresh" title="Fetch the latest OddsJam prices for what's on screen" hidden>Refresh</button></div>
   <div id="table-wrap"></div>
   <div id="csv-view" hidden></div>
 

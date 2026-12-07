@@ -1,4 +1,6 @@
 import express from 'express';
+import { DFS_SGO, ENABLED_LEAGUES } from './oddsjam-map.js';
+import * as oddsjam from './oddsjam.js';
 
 const API_BASE = 'https://api.sportsgameodds.com/v2';
 const API_KEY = process.env.SPORTS_ODDS_API_KEY_HEADER;
@@ -56,8 +58,9 @@ let leaguesCache = null;
 async function getLeagues() {
   if (leaguesCache && Date.now() - leaguesCache.at < LEAGUES_TTL_MS) return leaguesCache.data;
   const { data } = await sgo('/leagues');
+  // Only leagues checked against OddsJam are shown (user decision 2026-11-03).
   const leagues = data
-    .filter((l) => l.enabled)
+    .filter((l) => l.enabled && ENABLED_LEAGUES.has(l.leagueID))
     .map((l) => ({ leagueID: l.leagueID, name: l.name || l.leagueID, sportID: l.sportID }))
     .sort((a, b) => a.leagueID.localeCompare(b.leagueID));
   leaguesCache = { at: Date.now(), data: leagues };
@@ -269,6 +272,7 @@ function slimEvent(e) {
     const byBookmaker = {};
     for (const [book, b] of Object.entries(o.byBookmaker || {})) {
       if (book === 'unknown') continue; // API placeholder, not a real book
+      if (DFS_SGO.has(book)) continue; // DFS pick'em apps are not shown as books (user decision 2026-11-03)
       byBookmaker[book] = { odds: b.odds, line: b.overUnder ?? b.spread ?? null, available: b.available !== false, checked: b.lastUpdatedAt ?? null };
     }
     odds.push({
@@ -417,6 +421,7 @@ const badRequest = (msg) => Object.assign(new Error(msg), { status: 400 });
 
 function parseRange({ league, from, to }) {
   if (!league || !/^[A-Z0-9_]+$/.test(league)) throw badRequest('Invalid league');
+  if (!ENABLED_LEAGUES.has(league)) throw badRequest(`${league} is hidden until it has been checked against OddsJam`);
   const start = Date.parse(from);
   const end = Date.parse(to);
   if (!start || !end || end <= start || end - start > MAX_DAY_MS) throw badRequest('Invalid day range');
@@ -426,6 +431,28 @@ function parseRange({ league, from, to }) {
 
 app.get('/api/leagues', route(getLeagues));
 
+app.get('/api/status', route(async () => ({ oddsjam: { token: oddsjam.tokenStatus() } })));
+
+// oj=fetch when the page opens or switches to a market/CSV, oj=force for the Refresh button;
+// without it (live refreshes) the last OddsJam fetch is reused. OddsJam is never polled.
+const ojMode = (v) => (v === 'fetch' || v === 'force' ? v : null);
+
+// Waits for OddsJam up to OJ_WAIT_MS. If it takes longer (e.g. a CSV with many markets, since
+// requests are spaced out), the page gets what is there now, and once OddsJam is done the
+// monitor's version is bumped so the live stream makes open pages reload.
+const OJ_WAIT_MS = 8_000;
+async function withOddsjam(m, league, statIDs, mode) {
+  if (!mode) return;
+  const p = oddsjam.refresh(league, statIDs, mode);
+  const done = await Promise.race([p.then(() => true), new Promise((r) => setTimeout(r, OJ_WAIT_MS, false))]);
+  if (!done) {
+    p.then(() => {
+      m.version++;
+      broadcast(m);
+    });
+  }
+}
+
 app.get(
   '/api/day',
   route(async (req) => {
@@ -433,7 +460,15 @@ app.get(
     const range = parseRange(req.query);
     const m = await getDay(range.league, range.from, range.to);
     const day = m.data;
-    const stats = statSummary(day.events);
+    let stats = statSummary(day.events);
+    let events = day.events;
+    const known = stats.some((s) => s.statID === stat);
+    if (known) {
+      await withOddsjam(m, range.league, [stat], ojMode(req.query.oj));
+      events = oddsjam.merge(day.events, range.league, [stat]);
+      const merged = statSummary(events).find((s) => s.statID === stat);
+      stats = stats.map((s) => (s.statID === stat ? merged : s));
+    }
     const result = {
       ...monitorStatus(m),
       gameCount: day.events.length,
@@ -451,11 +486,12 @@ app.get(
         .sort((a, b) => (a.startsAt || '').localeCompare(b.startsAt || '')),
       stats,
       table: null,
+      oddsjam: oddsjam.status(range.league, known ? [stat] : []),
     };
     const summary = stats.find((s) => s.statID === stat);
     if (summary) {
       const wanted = books == null ? summary.books : String(books).split(',').filter(Boolean);
-      result.table = buildTable(day.events, stat, summary.books.filter((b) => wanted.includes(b)));
+      result.table = buildTable(events, stat, summary.books.filter((b) => wanted.includes(b)));
     }
     return result;
   }),
@@ -467,11 +503,15 @@ app.get(
     const range = parseRange(req.query);
     const statIDs = String(req.query.stats || '').split(',').filter(Boolean);
     const m = await getDay(range.league, range.from, range.to);
-    const stats = statSummary(m.data.events);
+    const offered = statIDs.filter((s) => m.data.events.some((e) => e.odds.some((o) => o.statID === s)));
+    await withOddsjam(m, range.league, offered, ojMode(req.query.oj));
+    const events = oddsjam.merge(m.data.events, range.league, offered);
+    const stats = statSummary(events);
     return {
       ...monitorStatus(m),
       available: statIDs.filter((s) => stats.some((x) => x.statID === s)),
-      ...buildCsv(m.data.events, statIDs, stats),
+      oddsjam: oddsjam.status(range.league, offered),
+      ...buildCsv(events, statIDs, stats),
     };
   }),
 );
@@ -513,5 +553,7 @@ try {
 
 app.listen(PORT, () => {
   console.log(`Plan: ${tier}, checking watched games every ${checkSeconds}s`);
+  const t = oddsjam.tokenStatus();
+  console.log(t.configured ? `OddsJam: on, token expires ${t.expiresAt || 'unknown'}` : 'OddsJam: off (no ODDSJAM_ACCESS_TOKEN), SGO only');
   console.log(`http://localhost:${PORT}`);
 });

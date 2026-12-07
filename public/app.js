@@ -14,6 +14,12 @@ let stream = null; // EventSource for the current league + date
 let streamKey = null;
 let streamNote = ''; // connection problems
 let monitorError = null; // last failed API check, reported by the server
+// OddsJam is fetched only on demand (user decision 2026-11-03): when a market or CSV is opened
+// or switched to, and on the Refresh button. These remember what was last fetched.
+let ojKey = null; // viewer: league|date|stat
+let ojCsvFetched = null; // CSV tab: { id, stats: Set }
+let refreshing = false; // the Refresh button's fetch is running
+let token = null; // OddsJam token status from the server: { configured, expiresAt, rejected }
 let prevCells = new Map();
 let format = 'american';
 try { format = localStorage.getItem('oddsFormat') || 'american'; } catch {}
@@ -152,8 +158,9 @@ async function api(path) {
   return body;
 }
 
-// refresh = triggered by the live monitor: keep the current view on screen while loading.
-async function load({ refresh = false } = {}) {
+// refresh = triggered by the live monitor (or the Refresh button): keep the current view on
+// screen while loading. oj = 'force' re-fetches OddsJam (Refresh button).
+async function load({ refresh = false, oj = null } = {}) {
   const seq = ++requestSeq;
   if (!state.league || !state.date) {
     day = null;
@@ -175,8 +182,13 @@ async function load({ refresh = false } = {}) {
   const p = new URLSearchParams({ league: state.league, from, to });
   if (state.stat) p.set('stat', state.stat);
   if (state.books) p.set('books', state.books.join(','));
+  const ok = `${key}|${state.stat}`;
+  if (oj) p.set('oj', oj);
+  else if (!refresh && state.stat && ok !== ojKey) p.set('oj', 'fetch'); // opened or switched to
   try {
     const res = await api(`/api/day?${p}`);
+    if (res.oddsjam?.token) setToken(res.oddsjam.token);
+    if (p.has('oj')) ojKey = ok;
     if (seq !== requestSeq) return;
     day = res;
     dayKey = key;
@@ -415,21 +427,89 @@ function ago(iso) {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
+// The OddsJam part of the status line. warn: OddsJam failed and SGO is shown instead.
+function ojStatus(oj, csv) {
+  const clock = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  switch (oj?.state) {
+    case 'ok': return { text: `OddsJam fetched ${ago(oj.fetchedAt)} ago${oj.partial ? ' (some markets SGO only)' : ''}` };
+    case 'unmapped': return { text: `SGO only for ${csv ? 'these markets' : 'this market'}` };
+    case 'none': return { text: 'OddsJam not fetched yet' };
+    case 'pending': return { text: 'Fetching OddsJam prices…' };
+    case 'blocked': return { text: `OddsJam blocked by Cloudflare, showing SGO prices${oj.retryAt ? ` (retry after ${clock(oj.retryAt)})` : ''}`, warn: true };
+    case 'auth': return { text: 'OddsJam token not accepted, showing SGO prices', warn: true };
+    case undefined: case 'off': return { text: '' };
+    default: return { text: `OddsJam unavailable (${oj.message}), showing SGO prices`, warn: true };
+  }
+}
+
+// What the Refresh button would re-fetch: the viewer's market or the open CSV, if OddsJam covers it.
+function refreshable() {
+  const d = view === 'csv' ? !presetsOpen && csvData : day?.table && state.stat && day;
+  return !!d && !['off', 'unmapped', undefined].includes(d.oddsjam?.state);
+}
+
 function renderUpdated() {
   const el = $('#updated');
+  const btn = $('#refresh');
+  btn.hidden = !refreshable() || !!streamNote;
+  btn.disabled = refreshing;
+  btn.textContent = refreshing ? 'Refreshing…' : 'Refresh';
   el.classList.toggle('warn', !!(streamNote || monitorError));
   if (streamNote) {
     el.textContent = streamNote;
     return;
   }
-  const d = view === 'csv' ? csvData : day;
+  const d = view === 'csv' ? (!presetsOpen && csvData) : day;
   if (!d?.checkedAt) {
     el.textContent = '';
     return;
   }
   let text = `Checked ${ago(d.checkedAt)} ago, last change ${d.changedAt ? ago(d.changedAt) + ' ago' : 'not seen yet'}`;
   if (monitorError) text += `. Last check failed (${monitorError.message}), retrying`;
+  const oj = (view === 'csv' || d.table) ? ojStatus(d.oddsjam, view === 'csv') : { text: '' };
+  if (oj.text) text += ` · ${oj.text}`;
+  if (oj.warn) el.classList.add('warn');
   el.textContent = text;
+}
+
+// ---------- OddsJam token notice ----------
+// A small notice from 7 days before the token expires (dismissible), and a lasting one once it
+// has expired or OddsJam rejects it (user request 2026-11-03).
+
+let noticeHtml = null;
+
+function setToken(t) {
+  token = t;
+  renderNotice();
+}
+
+function renderNotice() {
+  const el = $('#notice');
+  let html = '';
+  let alert = false;
+  if (token?.configured) {
+    const exp = token.expiresAt ? Date.parse(token.expiresAt) : null;
+    const date = exp && new Date(exp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    const fix = 'Put a new token in <code>ODDSJAM_ACCESS_TOKEN</code> in <code>.env</code> and restart the server.';
+    let dismissed = null;
+    try { dismissed = localStorage.getItem('tokenNoticeDismissed'); } catch {}
+    if (exp && exp <= Date.now()) {
+      alert = true;
+      html = `<p>The OddsJam access token expired on ${esc(date)}, so prices come from SGO only. ${fix}</p>`;
+    } else if (token.rejected) {
+      alert = true;
+      html = `<p>OddsJam did not accept the access token, so prices come from SGO only. ${fix}</p>`;
+    } else if (exp && exp - Date.now() <= 7 * 86_400_000 && dismissed !== token.expiresAt) {
+      const days = Math.max(1, Math.ceil((exp - Date.now()) / 86_400_000));
+      html = `<p>The OddsJam access token expires in ${days} day${days === 1 ? '' : 's'} (${esc(date)}). ${fix}</p>` +
+        '<button data-act="dismiss" title="Dismiss" aria-label="Dismiss">×</button>';
+    }
+  }
+  if (html === noticeHtml) return;
+  noticeHtml = html;
+  el.innerHTML = html;
+  el.hidden = !html;
+  el.classList.toggle('alert', alert);
 }
 
 // ---------- CSV export ----------
@@ -491,8 +571,15 @@ function applyPreset(p) {
   return true;
 }
 
+// CSVs and presets of leagues the app doesn't show (not yet checked against OddsJam) are kept
+// but hidden until their league is shown again.
+const shownLeague = (id) => leagues.some((l) => l.leagueID === id);
+const shownCsvs = () => csvs.filter((c) => shownLeague(c.league));
+const shownPresets = () => presets.filter((p) => shownLeague(p.league));
+
 function activeCsv() {
-  return csvs.find((c) => c.id === activeCsvId) || csvs[0] || null;
+  const list = shownCsvs();
+  return list.find((c) => c.id === activeCsvId) || list[0] || null;
 }
 
 function viewerCsv() {
@@ -514,7 +601,7 @@ function removeStat(c, stat) {
   saveCsvs();
 }
 
-async function loadCsv({ refresh = false } = {}) {
+async function loadCsv({ refresh = false, oj = null } = {}) {
   const seq = ++csvSeq;
   const c = activeCsv();
   if (!c) {
@@ -534,8 +621,15 @@ async function loadCsv({ refresh = false } = {}) {
     render();
   }
   const { from, to } = dayRange(c.date);
+  const q = new URLSearchParams({ league: c.league, from, to, stats: c.stats.join(',') });
+  // Fetch OddsJam when this CSV is opened or switched to, or has markets not fetched since.
+  const fresh = !ojCsvFetched || ojCsvFetched.id !== c.id || c.stats.some((s) => !ojCsvFetched.stats.has(s));
+  if (oj) q.set('oj', oj);
+  else if (!refresh && fresh) q.set('oj', 'fetch');
   try {
-    const res = await api(`/api/csv?${new URLSearchParams({ league: c.league, from, to, stats: c.stats.join(',') })}`);
+    const res = await api(`/api/csv?${q}`);
+    if (res.oddsjam?.token) setToken(res.oddsjam.token);
+    if (q.has('oj')) ojCsvFetched = { id: c.id, stats: new Set(c.stats) };
     if (seq !== csvSeq) return;
     csvData = res;
     csvDataFor = c.id;
@@ -698,17 +792,17 @@ function renderCsvAction() {
 function renderCsv(flash) {
   const c = activeCsv();
   activeCsvId = c?.id ?? null;
-  $('#csv-tabs').innerHTML = csvs
+  $('#csv-tabs').innerHTML = shownCsvs()
     .map((x) => `<span class="ctab${x === c && !presetsOpen ? ' on' : ''}">` +
       `<button data-csv="${esc(x.id)}">${esc(x.league)} · ${esc(fmtDate(x.date))} <span class="n">${x.stats.length}</span></button>` +
       `<button data-close="${esc(x.id)}" title="Delete this CSV" aria-label="Delete this CSV">×</button></span>`)
     .join('') +
-    `<span class="ctab presets${presetsOpen ? ' on' : ''}"><button data-presets>Presets <span class="n">${presets.length}</span></button></span>`;
+    `<span class="ctab presets${presetsOpen ? ' on' : ''}"><button data-presets>Presets <span class="n">${shownPresets().length}</span></button></span>`;
   const msg = $('#message');
   const body = $('#csv-view');
   if (presetsOpen) {
     msg.classList.remove('error');
-    msg.textContent = presets.length
+    msg.textContent = shownPresets().length
       ? 'To use a preset: in the viewer, pick its league and a date, then "New CSV from preset".'
       : 'No presets yet. Open a CSV and click Save as preset.';
     body.innerHTML = presetsHtml();
@@ -716,9 +810,9 @@ function renderCsv(flash) {
     return;
   }
   msg.classList.toggle('error', !!csvError);
-  if (c && (csvLoading || leaguesLoading) && !csvError) {
+  if ((leaguesLoading || (c && csvLoading)) && !csvError) {
     msg.textContent = '';
-    body.innerHTML = `<div class="csv-wrap">${loadingHtml(`Loading the ${c.league} ${fmtDate(c.date)} CSV…`)}</div>`;
+    body.innerHTML = `<div class="csv-wrap">${loadingHtml(c ? `Loading the ${c.league} ${fmtDate(c.date)} CSV…` : 'Loading leagues…')}</div>`;
     renderUpdated();
     return;
   }
@@ -758,8 +852,8 @@ function renderCsv(flash) {
 }
 
 function presetsHtml() {
-  if (!presets.length) return '';
-  const rows = [...presets]
+  if (!shownPresets().length) return '';
+  const rows = shownPresets()
     .sort((a, b) => a.league.localeCompare(b.league) || a.name.localeCompare(b.name))
     .map((p) => {
       const books = p.order
@@ -1052,6 +1146,7 @@ $('#csv-tabs').addEventListener('click', (e) => {
   const id = e.target.closest('[data-csv]')?.dataset.csv;
   if (id && (presetsOpen || id !== activeCsv()?.id)) {
     presetsOpen = false;
+    ojCsvFetched = null; // switched to: fetch OddsJam
     activeCsvId = id;
     saveCsvs();
     loadCsv();
@@ -1159,9 +1254,29 @@ $('#views').addEventListener('click', (e) => {
   const v = e.target.closest('[data-view]')?.dataset.view;
   if (!v || v === view) return;
   view = v;
+  ojKey = null; // opening a view fetches OddsJam for what it shows
+  ojCsvFetched = null;
   closePanels();
   writeUrl(true);
   reload();
+});
+
+$('#refresh').addEventListener('click', async () => {
+  if (refreshing) return;
+  refreshing = true;
+  renderUpdated();
+  try {
+    await (view === 'csv' ? loadCsv({ refresh: true, oj: 'force' }) : load({ refresh: true, oj: 'force' }));
+  } finally {
+    refreshing = false;
+    renderUpdated();
+  }
+});
+
+$('#notice').addEventListener('click', (e) => {
+  if (!e.target.closest('[data-act="dismiss"]')) return;
+  try { localStorage.setItem('tokenNoticeDismissed', token.expiresAt); } catch {}
+  renderNotice();
 });
 
 // Hover on a price: when the API last checked it (ages change, so computed on hover).
@@ -1181,6 +1296,7 @@ function tick() {
     if (view === 'viewer') load();
   }
   renderUpdated();
+  renderNotice(); // the expiry countdown moves with time
 }
 
 const reload = () => (view === 'csv' ? loadCsv() : load());
@@ -1191,7 +1307,9 @@ const reload = () => (view === 'csv' ? loadCsv() : load());
   readUrl();
   render();
   try {
-    leagues = await api('/api/leagues');
+    const [list, status] = await Promise.all([api('/api/leagues'), api('/api/status').catch(() => null)]);
+    leagues = list;
+    if (status?.oddsjam?.token) setToken(status.oddsjam.token);
   } catch (e) {
     error = e;
   }

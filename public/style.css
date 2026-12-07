@@ -14,6 +14,9 @@
   --faint: #949ba3; /* empty-cell dashes only: deliberately quiet */
   --flash: #ffe98a;
   --error: #b3261e;
+  --notice-bg: #fff3cd; /* token-expiry notice */
+  --notice-rule: #b58a00;
+  --alert-bg: #fde7e5; /* token rejected/expired */
   --focus: #1f5fd1;
   --scroll-thumb: #c5ccd4;
   --scroll-thumb-hover: #98a2ad;
@@ -43,6 +46,9 @@
     --faint: #5c636b;
     --flash: #5c4b00;
     --error: #ff8a80;
+    --notice-bg: #2f2709;
+    --notice-rule: #a8862a;
+    --alert-bg: #3a1916;
     --focus: #8ab4f8;
     --scroll-thumb: #3a4148;
     --scroll-thumb-hover: #5a646f;
@@ -223,6 +229,26 @@ header h1 { font-size: var(--fs-title); font-weight: 700; margin: 0; margin-righ
 #message.error { color: var(--error); font-weight: 600; }
 #updated { color: var(--muted); font-size: var(--fs-sm); }
 #updated.warn { color: var(--error); }
+#refresh { padding: 3px 14px; font-size: var(--fs-sm); }
+
+/* OddsJam token notice */
+#notice {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 10px 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--notice-rule);
+  border-left-width: 4px;
+  border-radius: 4px;
+  background: var(--notice-bg);
+  color: var(--ink);
+}
+#notice.alert { border-color: var(--error); background: var(--alert-bg); }
+#notice p { margin: 0; flex: 1; }
+#notice code { font-family: var(--num); font-size: var(--fs-sm); }
+#notice button { background: none; border: 0; padding: 2px 8px; cursor: pointer; color: var(--muted); font-size: var(--fs-lg); line-height: 1; }
+#notice button:hover { color: var(--ink); background: var(--hover); }
 
 /* table */
 #table-wrap {
