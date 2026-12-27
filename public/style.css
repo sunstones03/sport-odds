@@ -301,7 +301,7 @@ tbody tr:not(.game):hover { background: var(--hover); }
 td.player { font-weight: 600; }
 td.team { color: var(--muted); }
 td.ref, th.ref { background: var(--ref); }
-td.ref.last, th.ref.last { border-right: 2px solid var(--rule-strong); }
+table.odds .split { border-right: 2px solid var(--rule-strong); }
 
 tr.game th {
   position: sticky;

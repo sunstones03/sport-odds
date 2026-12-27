@@ -380,7 +380,8 @@ function renderTable(flash) {
     wrap.innerHTML = !state.stat && !error && day?.games?.length ? gamesHtml(day.games) : '';
     return;
   }
-  const cols = ['consensus', 'fair', ...t.books];
+  // Reference columns (consensus, fair) sit at the right end, after the books (user request 2026-12-27).
+  const cols = [...t.books, 'consensus', 'fair'];
   const next = new Map();
   // Fixed column widths, so a column looks the same whether 2 or 20 bookmakers are
   // selected. A trailing empty "filler" column takes up any leftover width, which keeps
@@ -388,8 +389,12 @@ function renderTable(flash) {
   const widths = [COL_W.player, COL_W.team, ...cols.map(() => COL_W.odds)];
   let html = `<table class="odds" style="min-width:${widths.reduce((a, b) => a + b, 0)}px"><colgroup>` +
     widths.map((w) => `<col style="width:${w}px">`).join('') + '<col></colgroup>';
-  html += '<thead><tr><th class="player">Player</th><th>Team</th><th class="ref">Consensus</th><th class="ref last">Fair</th>';
-  html += t.books.map((b) => `<th title="${esc(b)}">${esc(b)}</th>`).join('') + '<th class="filler"></th></tr></thead><tbody>';
+  // A heavier rule divides the books from the reference columns: on the right edge of the
+  // last book, or of Team when no book prices the market.
+  const split = (i) => (i === t.books.length - 1 ? ' class="split"' : '');
+  html += `<thead><tr><th class="player">Player</th><th${split(-1)}>Team</th>`;
+  html += t.books.map((b, i) => `<th${split(i)} title="${esc(b)}">${esc(b)}</th>`).join('') +
+    '<th class="ref">Consensus</th><th class="ref">Fair</th><th class="filler"></th></tr></thead><tbody>';
   for (const g of t.games) {
     html += `<tr class="game"><th colspan="${cols.length + 3}">` +
       `<span class="matchup">${esc(g.away.short)} @ ${esc(g.home.short)}</span>` +
@@ -398,8 +403,8 @@ function renderTable(flash) {
       '</th></tr>';
     for (const r of g.rows) {
       html += `<tr><td class="player">${esc(r.name)}</td>` +
-        `<td class="team">${esc(r.team)}</td>`;
-      for (const col of cols) {
+        `<td class="team${t.books.length ? '' : ' split'}">${esc(r.team)}</td>`;
+      for (const [i, col] of cols.entries()) {
         const isRef = col === 'consensus' || col === 'fair';
         const cell = col === 'consensus' ? r.consensus : col === 'fair' ? r.fair : r.books[col];
         const k = `${g.eventID}|${r.key}|${col}`;
@@ -407,7 +412,7 @@ function renderTable(flash) {
         const sig = JSON.stringify(['a', 'b'].map((s) => cell?.[s] && [cell[s].odds, cell[s].line, cell[s].available]));
         next.set(k, sig);
         const changed = flash && prevCells.has(k) && prevCells.get(k) !== sig;
-        const cls = [isRef ? 'ref' : '', col === 'fair' ? 'last' : '', changed ? 'chg' : ''].filter(Boolean).join(' ');
+        const cls = [isRef ? 'ref' : '', i === t.books.length - 1 ? 'split' : '', changed ? 'chg' : ''].filter(Boolean).join(' ');
         const checked = ['a', 'b'].map((s) => cell?.[s]?.checked).filter(Boolean).sort().pop();
         const closed = ['a', 'b'].some((s) => cell?.[s] && cell[s].odds != null && !cell[s].available);
         const data = (checked ? ` data-checked="${esc(checked)}"` : '') + (closed ? ' data-closed' : '');
